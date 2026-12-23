@@ -23,7 +23,9 @@ the session that made it.
 2. Pass those three as `conversation_id`, `agent_id` and `datapack_id` on every Meko call. Do not call
    `conversation_create`, reuse an older id or leave one out, even if Meko's own instructions say to.
    Otherwise your commits can't be linked to what you read.
-3. Search memory before you rely on an assumption about units, formats, limits or external APIs.
+3. Search memory before you rely on an assumption about units, formats, limits or external APIs. Use
+   `context_search` or `memory_search`, not `memory_get_all` or `memory_get_by_id`: Meko does not log
+   which memories those two return, so what you read can't be traced.
 4. Save new project facts with `memory_add`, one fact each.
 5. Commit in the same worktree. The hooks link the commit to your session.
 """
@@ -109,12 +111,19 @@ def warn_unlinked(meko, session):
     """Tell the agent now, while it can still fix it, if its searches aren't reaching its session."""
     if not session.get("started"):
         return
-    others = {}
+    others, listed = {}, False
     for call in trace.load_calls(meko, since=trace.when(session["started"])):
         if call["tool"] in ("memory_search", "context_search") and call["agent_id"] != engine.AGENT:
             if call["conversation_id"] == session["conversation"]:
                 return
             others.setdefault(call["conversation_id"], call["agent_id"])
+        elif call["tool"] in trace.UNLOGGED and call["conversation_id"] == session["conversation"]:
+            listed = True
+    if listed:
+        print("recall: warning: this session read memories only with memory_get_all or memory_get_by_id. Meko does "
+              "not log what they return, so this commit can't be linked to what you read. Use context_search or "
+              "memory_search.", file=sys.stderr)
+        return
     strays = {agent for conv, agent in others.items() if not conv or not engine.started_by_recall(
         meko, trace.Session(conv, agent, "", None))}
     if strays:
@@ -144,8 +153,8 @@ def show(plan):
     for mid, m in plan.derived.items():
         print(f"\n  Derived memory {mid} by {m['agent']}:\n    {m['text']}")
     if plan.unlinked:
-        print("\n  WARNING: not fully traced, so the counts above may be too low. These agents had the memory but\n"
-              "  did not use the conversation from `recall session`:")
+        print("\n  WARNING: not fully traced, so the counts above may be too low. These agents had the memory,\n"
+              "  or may have had it, in a way that can't be tied to their commits:")
         for u in plan.unlinked:
             print(f"    {u['agent']} {u['why']} ({u['at'][:19].replace('T', ' ')} UTC)")
             for c in u["commits"]:

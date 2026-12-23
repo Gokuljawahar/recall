@@ -132,7 +132,8 @@ def make_plan(meko, repo, memory_id, truth, probe):
     plan.unlinked = [{"session": e.session.id, "agent": e.session.agent, "why": why,
                       "at": e.at.isoformat(timespec="seconds"),
                       "commits": [{"sha": c.sha, "subject": c.subject} for c in maybe]}
-                     for e, why, maybe in tracing.unlinked(memory_id, exposed, plan.derived, commits, sessions,
+                     for e, why, maybe in tracing.unlinked(memory_id, exposed, plan.derived, commits,
+                                                           [s for s in sessions if s.agent != AGENT],
                                                            lambda s: started_by_recall(meko, s))]
 
     at_head = probe.at("HEAD")

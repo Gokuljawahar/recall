@@ -1,7 +1,11 @@
 """Who read a memory, what they wrote afterwards, and who read that."""
+from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+
+LISTED = 20                                        # how many memories memory_get_all returns, newest first
+UNLOGGED = ("memory_get_all", "memory_get_by_id")  # Meko logs these calls, but not which memories they returned
 
 
 def when(text):
@@ -23,6 +27,7 @@ class Session:
     reads: list = field(default_factory=list)     # (time, memory id, tool)
     wrote: list = field(default_factory=list)     # (turn time, memory id, text)
     commits: dict = field(default_factory=dict)   # sha -> turn time
+    listed: list = field(default_factory=list)    # (time, memory ids it may have returned, tool), for UNLOGGED
     known: bool = True                            # False when Meko has no conversation with this id
 
 
@@ -110,7 +115,14 @@ def add_unfiled(meko, sessions):
             session.started = min(session.started, at)
         return session
 
+    memories = sorted(((when(m["created_at"]), m) for m in load_memories(meko)), key=lambda pair: pair[0])
+    times = [at for at, _ in memories]
     for call in load_calls(meko):
+        if call["tool"] in UNLOGGED and call.get("ok", True):
+            at = when(call["at"])
+            there = [m["id"] for _, m in memories[:bisect_right(times, at)]]
+            maybe = there[-LISTED:] if call["tool"] == "memory_get_all" else there
+            owner(call["conversation_id"], call["agent_id"], at).listed.append((at, frozenset(maybe), call["tool"]))
         ids = [mid for step in call.get("steps") or [] for mid in step.get("ids") or []]
         if ids:
             at = when(call["at"])
@@ -118,9 +130,8 @@ def add_unfiled(meko, sessions):
             have = set(session.reads)
             session.reads += [r for r in ((at, mid, call["tool"]) for mid in ids) if r not in have]
     filed = {mid for s in sessions for _, mid, _ in s.wrote}
-    for memory in load_memories(meko):
+    for at, memory in memories:
         if memory["id"] not in filed:
-            at = when(memory["created_at"])
             owner(memory["conversation_id"], memory["agent_id"], at).wrote.append((at, memory["id"], memory["data"]))
     return sessions
 
@@ -174,7 +185,8 @@ def made(commit, session=None):
 
 
 def unlinked(memory_id, exposed, derived, commits, sessions, started_by_recall):
-    """Reads that can't be tied to commits, because they were sent under the wrong conversation_id.
+    """Reads that can't be tied to commits: sent under the wrong conversation_id, or made with a call
+    whose results Meko does not log.
 
     Returns [(Exposure, reason, [commits that may be affected but were not traced])]. An agent that
     reads in one conversation and commits in another looks harmless on both sides, so say so.
@@ -184,6 +196,12 @@ def unlinked(memory_id, exposed, derived, commits, sessions, started_by_recall):
     others = [(c, by_id.get(c.conversation)) for c in commits if c.sha not in traced]
     committed = {c.conversation for c in commits}
     committers = {by_id[c].agent for c in committed if c in by_id}
+
+    def suspects(session, at):
+        # An agent that never committed under this name may have committed under another.
+        return [c for c, s in others if made(c, s) >= at and
+                (session.agent not in committers or not s or s.agent == session.agent)]
+
     found = []
     for exposure in sorted(exposed.values(), key=lambda e: e.at):
         mine = exposure.session
@@ -198,7 +216,21 @@ def unlinked(memory_id, exposed, derived, commits, sessions, started_by_recall):
         reason = "used a conversation that `recall session` did not start" if mine.known else \
                  "gave no conversation_id" if mine.id.startswith("no id, ") else \
                  "gave a conversation_id that Meko does not know"
-        # An agent that never committed under this name may have committed under another.
-        found.append((exposure, reason, [c for c, s in others if made(c, s) >= exposure.at and
-                                         (mine.agent not in committers or not s or s.agent == mine.agent)]))
+        found.append((exposure, reason, suspects(mine, exposure.at)))
+
+    for mine in sessions:
+        hits = [(at, tool) for at, ids, tool in mine.listed if memory_id in ids or not ids.isdisjoint(derived)]
+        if not hits:
+            continue
+        at, tool = min(hits)
+        if mine.id in exposed and exposed[mine.id].at <= at:
+            continue        # a search had already returned it, so everything after is traced
+        ours = mine.id in committed or mine.known and started_by_recall(mine)
+        maybe = [c for c, s in others if s is mine and made(c, s) >= at] if ours else suspects(mine, at)
+        saved = sum(wrote_at >= at for wrote_at, _, _ in mine.wrote)
+        if maybe or saved or not ours:
+            reason = f"called {tool}, and Meko does not log what that returned, so it may have seen the memory"
+            if saved:
+                reason += f". It saved {saved} {'memory' if saved == 1 else 'memories'} afterwards"
+            found.append((Exposure(mine, memory_id, at, tool, 0), reason, maybe))
     return found

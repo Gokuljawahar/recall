@@ -158,6 +158,58 @@ class Unlinked(unittest.TestCase):
                 cli.warn_unlinked(FakeMeko(calls, ours=("ours",)), now)
             self.assertEqual("conversation_id=s" in err.getvalue(), warns, calls)
 
+    def test_listing_memories_is_not_a_silent_read(self):
+        ms = [memory("M", 1, "w", "agent-w")]
+        commits = [commit("early", "a", 2), commit("late", "a", 9)]
+        for tool in ("memory_get_all", "memory_get_by_id"):
+            exposed, _, rows = self.look([session("w"), session("a")], commits, [call(1, 5, "a", "agent-a", tool=tool)], ms, ours=("w",))
+            self.assertNotIn("a", exposed)           # it may have seen it, which is not proof
+            self.assertEqual([(who, maybe) for who, _, maybe in rows], [("agent-a", ["late"])])
+            self.assertIn(tool, rows[0][1])
+
+    def test_listing_that_could_not_show_the_memory(self):
+        newer = [memory(f"n{i}", 2, "x", "agent-x") for i in range(20)]
+        for ms, minute in (([memory("M", 1, "w", "agent-w"), *newer], 5),     # pushed out of the newest 20
+                           ([memory("M", 7, "w", "agent-w")], 5)):            # not saved yet
+            _, _, rows = self.look([session("w"), session("x"), session("a")], [commit("late", "a", 9)],
+                                   [call(1, minute, "a", "agent-a", tool="memory_get_all")], ms, ours=("w",))
+            self.assertEqual(rows, [])
+
+    def test_listing_after_a_search_adds_nothing(self):
+        _, _, rows = self.look([session("w"), session("a")], [commit("late", "a", 9)],
+                               [call(1, 4, "a", "agent-a", "M"), call(2, 5, "a", "agent-a", tool="memory_get_all")],
+                               [memory("M", 1, "w", "agent-w")], ours=("w",))
+        self.assertEqual(rows, [])
+
+    def test_saving_after_a_listing_is_reported(self):
+        ms = [memory("M", 1, "w", "agent-w")]
+        sessions = [session("w", wrote=[(1, "M")]), session("a")]
+        _, _, rows = self.look(sessions, [commit("w1", "w", 3)], [call(1, 5, "a", "agent-a", tool="memory_get_all")],
+                               [*ms, memory("E", 6, "a", "agent-a")], ours=("a",))
+        self.assertIn("saved 1 memory afterwards", rows[0][1])
+
+    def test_listing_a_derived_memory(self):
+        newer = [memory(f"n{i}", 2, "x", "agent-x") for i in range(20)]      # M itself is out of the list
+        _, derived, rows = self.look([session("w"), session("x"), session("a")], [commit("late", "a", 9)],
+                                     [call(1, 5, "a", "agent-a", tool="memory_get_all")],
+                                     [memory("M", 1, "w", "agent-w"), *newer, memory("D", 3, "w", "agent-w")], ours=("w",))
+        self.assertEqual(set(derived), {"D"})
+        self.assertEqual([maybe for _, _, maybe in rows], [["late"]])
+
+    def test_listing_without_an_id(self):
+        _, _, rows = self.look([session("w"), session("a")], [commit("late", "a", 9)],
+                               [call(1, 5, "", "agent-a", tool="memory_get_all")], [memory("M", 1, "w", "agent-w")], ours=("w",))
+        self.assertEqual([(who, maybe) for who, _, maybe in rows], [("agent-a", ["late"])])
+
+    def test_commit_hook_warns_about_listing(self):
+        now = {"conversation": "s", "agent": "a", "started": t(0).isoformat()}
+        listing = call(1, 1, "s", "a", tool="memory_get_all")
+        for calls, warns in (([listing], True), ([listing, call(2, 2, "s", "a")], False)):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                cli.warn_unlinked(FakeMeko(calls), now)
+            self.assertEqual("memory_get_all" in err.getvalue(), warns)
+
     def test_report_says_so(self):
         plan = engine.Plan("R-1", "m", "w", "r", "w", "c", "2026-12-23T00:00:00")
         self.assertNotIn("Not fully traced", report.render(plan))

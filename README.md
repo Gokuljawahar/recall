@@ -70,7 +70,9 @@ exits 0 when clean. Any other exit code stops the recall. See `demo/check_units.
 - Only commits made through a Recall session, on the current branch, are traced. If an agent reads the memory
   under a missing or different `conversation_id`, Recall can't tell which commits are its own. It warns at the
   commit and in the report, and lists the commits to check by hand.
-- Only searches are traced. Meko does not log which memories `memory_get_all` or `memory_get_by_id` returned.
+- Only searches are traced. Meko does not log which memories `memory_get_all` or `memory_get_by_id` returned. The
+  rules tell agents to search instead. If one doesn't, and the wrong memory could have been in the reply, Recall
+  warns and lists the commits to check by hand.
 - Reads of a memory after it was promoted to shared knowledge are not traced yet.
 - It cannot undo what the bad code already did in production, such as a wrong invoice that was sent.
 
