@@ -56,10 +56,13 @@ def render(plan):
                     f"<th>Text</th><th>Now</th></tr>{derived}</table></div>")
     if plan.unlinked:
         body.append('<h2 class="hold">Not fully traced</h2><p>These agents had the memory, or may have had it, '
-                    "in a way that can't be tied to their commits. The counts above may be too low. Check the commits listed here by hand.</p><ul>" + "".join(
+                    "in a way that can't be tied to their commits. The counts above may be too low. Commits marked in red broke something, but are not proven to come "
+                    "from this memory, so they are not repaired. Check them by hand.</p><ul>" + "".join(
                         f"<li>{e(u['agent'])} {e(u['why'])} ({e(u['at'][:19].replace('T', ' '))} UTC). "
-                        + ("May be affected: " + ", ".join(f"<code>{e(c['sha'][:8])}</code> {e(c['subject'])}"
-                                                           for c in u["commits"]) if u["commits"]
+                        + ("May be affected:<br>" + "<br>".join(
+                            f"<code class=\"{'bad' if c.get('findings') else 'ok'}\">{e(c['sha'][:8])}</code> {e(c['subject'])}"
+                            + "".join(f" &mdash; <code>{e(f)}</code> {e(r)}" for f, r in c.get("findings", {}).items())
+                            for c in u["commits"]) if u["commits"]
                            else "No untraced commit came after it.") + "</li>" for u in plan.unlinked) + "</ul>")
     if plan.untraced:
         body.append("<h2>Failing, but not explained by this memory</h2><ul>" + "".join(

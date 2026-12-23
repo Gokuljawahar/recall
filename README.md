@@ -73,7 +73,12 @@ exits 0 when clean. Any other exit code stops the recall. See `demo/check_units.
 - Only searches are traced. Meko does not log which memories `memory_get_all` or `memory_get_by_id` returned. The
   rules tell agents to search instead. If one doesn't, and the wrong memory could have been in the reply, Recall
   warns and lists the commits to check by hand.
-- Reads of a memory after it was promoted to shared knowledge are not traced yet.
+- For a memory promoted to shared knowledge, Meko logs how many results a search returned, not which. Recall lists
+  every session that may have read it and runs the check on their commits, but doesn't repair those by itself. For
+  an exact trace, turn on **Keep call contents** in Meko's Settings before the agents work. Meko then stores what
+  agents send and receive for 7 days.
+- Meko can't edit a promoted memory. `--apply` saves and promotes the corrected text, then deletes the wrong one. The
+  recall record keeps the old text.
 - It cannot undo what the bad code already did in production, such as a wrong invoice that was sent.
 
 ## Tests

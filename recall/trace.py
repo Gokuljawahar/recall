@@ -1,11 +1,14 @@
 """Who read a memory, what they wrote afterwards, and who read that."""
-from bisect import bisect_right
+import json
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from .meko import MekoError
+
 LISTED = 20                                        # how many memories memory_get_all returns, newest first
 UNLOGGED = ("memory_get_all", "memory_get_by_id")  # Meko logs these calls, but not which memories they returned
+KNOWLEDGE = ("context_search", "knowledgebase_search")   # for shared knowledge it logs only how many
 
 
 def when(text):
@@ -27,7 +30,7 @@ class Session:
     reads: list = field(default_factory=list)     # (time, memory id, tool)
     wrote: list = field(default_factory=list)     # (turn time, memory id, text)
     commits: dict = field(default_factory=dict)   # sha -> turn time
-    listed: list = field(default_factory=list)    # (time, memory ids it may have returned, tool), for UNLOGGED
+    listed: list = field(default_factory=list)    # (time, memory ids it may have returned, tool), when not logged
     known: bool = True                            # False when Meko has no conversation with this id
 
 
@@ -86,14 +89,33 @@ def load_calls(meko, since=None):
         query["before"] = page["calls"][-1]["id"]
 
 
-def load_memories(meko):
+def load_memories(meko, kind="memories"):
+    """kind is "memories", or "promoted_memories" for the ones promoted to shared knowledge."""
     number = 1
     while True:
-        page = meko.rest("/memories", datapack_id=meko.datapack, page=number, page_size=100)
-        yield from page["memories"]
+        page = meko.rest("/" + kind.replace("_", "-"), datapack_id=meko.datapack, page=number, page_size=100)
+        yield from page[kind]
         if number >= page["total_pages"]:
             return
         number += 1
+
+
+def kept_ids(meko, call):
+    """The memories a call returned, from its kept contents. None if Meko didn't keep them (off by default)."""
+    if not call.get("has_contents"):
+        return None
+    try:
+        reply = json.loads(meko.rest(f"/calls/{call['id']}")["reply"])
+        if call["tool"] in KNOWLEDGE:
+            rows = reply["results"] if call["tool"] == "knowledgebase_search" else reply["results"]["knowledge_base"]
+            ids = [(row.get("metadata_filters") or {}).get("memory_id") for row in rows or []]
+        elif call["tool"] == "memory_get_all":
+            ids = [row["id"] for row in (reply.get("memories") or []) + (reply.get("promoted_memories") or [])]
+        else:
+            ids = [(reply.get("result") or reply)["id"]]
+    except (MekoError, ValueError, KeyError, TypeError, AttributeError):       # expired, or cut short
+        return None
+    return [mid for mid in ids if mid]
 
 
 def add_unfiled(meko, sessions):
@@ -115,22 +137,34 @@ def add_unfiled(meko, sessions):
             session.started = min(session.started, at)
         return session
 
-    memories = sorted(((when(m["created_at"]), m) for m in load_memories(meko)), key=lambda pair: pair[0])
-    times = [at for at, _ in memories]
+    memories = [(when(m["created_at"]), None, m) for m in load_memories(meko)]
+    memories += [(when(m["created_at"]), when(m.get("promoted_to_kb_at") or m["created_at"]), m)
+                 for m in load_memories(meko, "promoted_memories")]
+    memories.sort(key=lambda row: row[0])
+
+    def possible(tool, at):
+        """What a call at this time could have returned, when Meko only says that it returned something."""
+        private = [m["id"] for made, promoted, m in memories if made <= at and not (promoted and promoted <= at)]
+        shared = [m["id"] for _, promoted, m in memories if promoted and promoted <= at]
+        if tool in KNOWLEDGE:
+            return frozenset(shared)
+        return frozenset(private[-LISTED:] + shared[-LISTED:] if tool == "memory_get_all" else private)
+
     for call in load_calls(meko):
-        if call["tool"] in UNLOGGED and call.get("ok", True):
-            at = when(call["at"])
-            there = [m["id"] for _, m in memories[:bisect_right(times, at)]]
-            maybe = there[-LISTED:] if call["tool"] == "memory_get_all" else there
-            owner(call["conversation_id"], call["agent_id"], at).listed.append((at, frozenset(maybe), call["tool"]))
+        at, tool = when(call["at"]), call["tool"]
         ids = [mid for step in call.get("steps") or [] for mid in step.get("ids") or []]
+        if call.get("ok", True) and (tool in UNLOGGED or tool in KNOWLEDGE and call.get("kb_n")):
+            seen = kept_ids(meko, call)
+            maybe = possible(tool, at) if seen is None else ()
+            ids += seen or []
+            if maybe:
+                owner(call["conversation_id"], call["agent_id"], at).listed.append((at, maybe, tool))
         if ids:
-            at = when(call["at"])
             session = owner(call["conversation_id"], call["agent_id"], at)
             have = set(session.reads)
-            session.reads += [r for r in ((at, mid, call["tool"]) for mid in ids) if r not in have]
+            session.reads += [r for r in ((at, mid, tool) for mid in ids) if r not in have]
     filed = {mid for s in sessions for _, mid, _ in s.wrote}
-    for at, memory in memories:
+    for at, _, memory in memories:
         if memory["id"] not in filed:
             owner(memory["conversation_id"], memory["agent_id"], at).wrote.append((at, memory["id"], memory["data"]))
     return sessions
@@ -229,7 +263,8 @@ def unlinked(memory_id, exposed, derived, commits, sessions, started_by_recall):
         maybe = [c for c, s in others if s is mine and made(c, s) >= at] if ours else suspects(mine, at)
         saved = sum(wrote_at >= at for wrote_at, _, _ in mine.wrote)
         if maybe or saved or not ours:
-            reason = f"called {tool}, and Meko does not log what that returned, so it may have seen the memory"
+            what = "shared knowledge" if tool in KNOWLEDGE else "memories"
+            reason = f"called {tool}, and Meko did not log which {what} it returned, so it may have seen this one"
             if saved:
                 reason += f". It saved {saved} {'memory' if saved == 1 else 'memories'} afterwards"
             found.append((Exposure(mine, memory_id, at, tool, 0), reason, maybe))

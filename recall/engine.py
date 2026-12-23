@@ -11,6 +11,7 @@ from . import trace as tracing
 from .meko import MekoError
 
 AGENT = "recall"
+NO_CONVERSATION = "0" * 32
 SESSION_MARK = "recall_session"       # in the metadata of conversations that `recall session` made
 DEFECTIVE, HEALED, CLEARED = "defective", "already fixed", "cleared"
 
@@ -56,6 +57,11 @@ class Plan:
     def defective(self):
         return [v for v in self.verdicts if v.verdict == DEFECTIVE]
 
+    @property
+    def suspect(self):
+        """Commits that broke something and may have come from this memory, but aren't proven to."""
+        return {c["sha"] for u in self.unlinked for c in u["commits"] if c.get("findings")}
+
     def to_json(self):
         return json.dumps(asdict(self), indent=2, ensure_ascii=False)
 
@@ -97,9 +103,15 @@ class Probe:
 
 
 def get_memory(meko, memory_id):
-    memory = meko.tool("memory_get_by_id", datapack_id=meko.datapack, agent_id=AGENT,
-                       conversation_id="0" * 32, memory_id=memory_id)
-    return memory.get("result", memory)
+    try:
+        memory = meko.tool("memory_get_by_id", datapack_id=meko.datapack, agent_id=AGENT,
+                           conversation_id=NO_CONVERSATION, memory_id=memory_id)
+        return memory.get("result", memory)
+    except MekoError:
+        for row in tracing.load_memories(meko, "promoted_memories"):       # Meko hides these from the tool
+            if row["id"] == memory_id:
+                return {"memory": row["data"], "agent_id": row["agent_id"], "run_id": row["conversation_id"]}
+        raise
 
 
 def started_by_recall(meko, session):
@@ -129,20 +141,26 @@ def make_plan(meko, repo, memory_id, truth, probe):
                     for e in sorted(exposed.values(), key=lambda e: e.at)]
     commits = repo.commits()
     plan.commits_total = len(commits)
+    at_head = probe.at("HEAD")
+    explained = set()
+
+    def broke(commit):
+        """What this commit introduced, and what of that is still wrong."""
+        before, after = probe.at(commit.parent), probe.at(commit.sha)
+        introduced = {f: why for f, why in after.items() if f not in before and f in commit.files}
+        live = {f: why for f, why in introduced.items() if f in at_head}
+        explained.update(live)
+        return introduced, live
+
     plan.unlinked = [{"session": e.session.id, "agent": e.session.agent, "why": why,
                       "at": e.at.isoformat(timespec="seconds"),
-                      "commits": [{"sha": c.sha, "subject": c.subject} for c in maybe]}
+                      "commits": [{"sha": c.sha, "subject": c.subject, "findings": broke(c)[1]} for c in maybe]}
                      for e, why, maybe in tracing.unlinked(memory_id, exposed, plan.derived, commits,
                                                            [s for s in sessions if s.agent != AGENT],
                                                            lambda s: started_by_recall(meko, s))]
 
-    at_head = probe.at("HEAD")
-    explained = set()
     for commit, exposure in tracing.exposed_commits(exposed, commits):
-        before, after = probe.at(commit.parent), probe.at(commit.sha)
-        introduced = {f: why for f, why in after.items() if f not in before and f in commit.files}
-        live = {f: why for f, why in introduced.items() if f in at_head}
-        explained |= set(live)
+        introduced, live = broke(commit)
         verdict = DEFECTIVE if live else HEALED if introduced else CLEARED
         plan.verdicts.append(Verdict(
             commit.sha, commit.subject, exposure.session.agent, exposure.session.id, exposure.session.title,
@@ -154,22 +172,37 @@ def make_plan(meko, repo, memory_id, truth, probe):
 
 # carrying it out ---------------------------------------------------------
 
+def rewrite(meko, plan, memory_id, text, agent, conversation):
+    """Change a memory's text. Meko refuses to edit a promoted one, so that is replaced: the new text is
+    saved and promoted first, and only then is the old one deleted. The recall record keeps the old text."""
+    try:
+        meko.tool("memory_update", datapack_id=meko.datapack, agent_id=agent, conversation_id=conversation,
+                  memory_id=memory_id, text=text)
+        return
+    except MekoError as err:
+        if "memory_is_promoted" not in str(err):
+            raise
+    ours = {"datapack_id": meko.datapack, "agent_id": AGENT, "conversation_id": NO_CONVERSATION}
+    new = meko.tool("memory_add", messages=[{"role": "user", "content": text}], **ours)["results"][0]["id"]
+    done = meko.tool("memory_promote", memory_ids=[new], **ours)
+    if new not in done["inserted_ids"] + done["updated_ids"]:
+        raise MekoError(f"memory_promote: {new} holds the new text but was not promoted, so {memory_id} was left alone")
+    meko.delete_promoted(memory_id)
+    plan.result.setdefault("replaced", {})[memory_id] = new
+
+
 def correct_memories(meko, plan, keep=()):
     """Fix the source first, so no agent picks the mistake up while the code is being repaired."""
-    meko.tool("memory_update", datapack_id=meko.datapack, agent_id=plan.writer,
-              conversation_id=plan.writer_session, memory_id=plan.memory_id,
-              text=f"{plan.truth} (Corrected by recall {plan.id}.)")
+    rewrite(meko, plan, plan.memory_id, f"{plan.truth} (Corrected by recall {plan.id}.)", plan.writer, plan.writer_session)
     held, failed = [], {}
     for mid, memory in plan.derived.items():
         if mid in keep:
             continue
         try:
-            meko.tool("memory_update", datapack_id=meko.datapack, agent_id=memory["agent"],
-                      conversation_id=memory["session"], memory_id=mid,
-                      text=f"ON HOLD, do not rely on this until a person has checked it (recall {plan.id}): "
-                           f"{memory['text']}")
+            rewrite(meko, plan, mid, f"ON HOLD, do not rely on this until a person has checked it (recall {plan.id}): "
+                                     f"{memory['text']}", memory["agent"], memory["session"])
             held.append(mid)
-        except MekoError as err:      # e.g. already promoted to shared knowledge
+        except MekoError as err:
             failed[mid] = str(err)
     return held, failed
 

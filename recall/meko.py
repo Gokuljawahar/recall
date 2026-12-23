@@ -92,6 +92,10 @@ class Meko:
                 raise MekoError(f"No datapack named {self.datapack_name!r}.")
         return self._datapack_id
 
+    def delete_promoted(self, memory_id):
+        query = urllib.parse.urlencode({"datapack_id": self.datapack})
+        self._send("DELETE", f"/api/v1/promoted-memories/{urllib.parse.quote(memory_id, safe='')}?{query}")
+
     def create_datapack(self, description=""):
         reply = self._send("POST", "/api/v1/datapacks", {"name": self.datapack_name, "description": description})
         if reply.get("error"):

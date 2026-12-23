@@ -113,7 +113,7 @@ def warn_unlinked(meko, session):
         return
     others, listed = {}, False
     for call in trace.load_calls(meko, since=trace.when(session["started"])):
-        if call["tool"] in ("memory_search", "context_search") and call["agent_id"] != engine.AGENT:
+        if call["tool"] in ("memory_search", *trace.KNOWLEDGE) and call["agent_id"] != engine.AGENT:
             if call["conversation_id"] == session["conversation"]:
                 return
             others.setdefault(call["conversation_id"], call["agent_id"])
@@ -138,6 +138,9 @@ def cmd_find(args, repo):
     rows = meko.rest("/memories", datapack_id=meko.datapack, q=args.text, limit=20)
     for m in rows.get("memories", []):
         print(f"{m['id']}  {m.get('agent_id', '')}: {m.get('data') or m.get('memory')}")
+    for m in trace.load_memories(meko, "promoted_memories"):
+        if args.text.lower() in m["data"].lower():
+            print(f"{m['id']}  {m['agent_id']} (promoted): {m['data']}")
 
 
 def show(plan):
@@ -158,9 +161,14 @@ def show(plan):
         for u in plan.unlinked:
             print(f"    {u['agent']} {u['why']} ({u['at'][:19].replace('T', ' ')} UTC)")
             for c in u["commits"]:
-                print(f"         may be affected, check by hand: {c['sha'][:8]}  {c['subject']}")
+                print(f"      {'BAD?' if c['findings'] else 'ok  '} {c['sha'][:8]}  {c['subject']}")
+                for path, why in c["findings"].items():
+                    print(f"           {path}: {why}")
             if not u["commits"]:
                 print("         no untraced commit came after it")
+        if plan.suspect:
+            print("  BAD? = the check says it broke something, but it isn't proven to come from this memory. It won't\n"
+                  "  be repaired automatically. Check it by hand.")
     if plan.untraced:
         print("\n  Also failing the check, but not explained by this memory:")
         for path, why in plan.untraced.items():
@@ -180,6 +188,8 @@ def cmd_open(args, repo):
     held, failed = engine.correct_memories(meko, plan, set(args.keep))
     plan.result.update(held=held, not_held=failed)
     print(f"\nCorrected the memory. Derived memories put on hold: {len(held)}.")
+    for old, new in plan.result.get("replaced", {}).items():
+        print(f"  Promoted memory {old[:8]} can't be edited, so {new} replaces it.")
     for mid, why in failed.items():
         print(f"  Could not hold {mid}: {why}")
     if plan.defective and args.fix:
@@ -189,7 +199,7 @@ def cmd_open(args, repo):
     plan.result.update(conversation=conv, artifact=artifact)
     out.write_text(report.render(plan))
     print(f"Decisions logged in Meko conversation {conv}. Report: {out}")
-    if plan.defective and not plan.result.get("repair", {}).get("ok"):
+    if plan.suspect or plan.defective and not plan.result.get("repair", {}).get("ok"):
         sys.exit(1)
 
 

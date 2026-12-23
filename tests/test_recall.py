@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from recall import cli, engine, meko, report  # noqa: E402
 from recall.git import Commit, Repo  # noqa: E402
+from recall.meko import MekoError  # noqa: E402
 from recall.trace import Session, add_unfiled, exposed_commits, trace, unlinked, when  # noqa: E402
 
 T0 = datetime(2026, 12, 23, tzinfo=timezone.utc)
@@ -71,15 +73,19 @@ class FakeMeko:
     """The call log and memory list, two calls or memories to a page."""
     datapack = "pack"
 
-    def __init__(self, calls=(), memories=(), ours=()):
+    def __init__(self, calls=(), memories=(), ours=(), promoted=(), replies=None):
         self.calls, self.memories, self.ours = list(calls), list(memories), ours
+        self.promoted, self.replies = list(promoted), replies or {}
 
     def rest(self, path, **q):
         if path == "/calls":
             rows = [c for c in sorted(self.calls, key=lambda c: -c["id"]) if c["id"] < q.get("before", 10**9)]
             return {"calls": rows[:2], "more": len(rows) > 2}
-        start = (q["page"] - 1) * 2
-        return {"memories": self.memories[start:start + 2], "total_pages": (len(self.memories) + 1) // 2}
+        if path.startswith("/calls/"):
+            return {"reply": self.replies[int(path.split("/")[-1])]}
+        kind = path[1:].replace("-", "_")
+        rows, start = {"memories": self.memories, "promoted_memories": self.promoted}[kind], (q["page"] - 1) * 2
+        return {kind: rows[start:start + 2], "total_pages": (len(rows) + 1) // 2}
 
     def tool(self, name, /, **args):
         assert name == "conversation_get", name
@@ -214,11 +220,114 @@ class Unlinked(unittest.TestCase):
         plan = engine.Plan("R-1", "m", "w", "r", "w", "c", "2026-12-23T00:00:00")
         self.assertNotIn("Not fully traced", report.render(plan))
         plan.unlinked = [{"session": "x", "agent": "<z>", "why": "gave no conversation_id", "at": "2026-12-23T00:00:00",
-                          "commits": [{"sha": "a" * 40, "subject": "Add <b>"}]}]
+                          "commits": [{"sha": "a" * 40, "subject": "Add <b>", "findings": {"x.py": "is <i>"}}]}]
         page = report.render(plan)
         self.assertIn("Not fully traced", page)
         self.assertIn("&lt;z&gt; gave no conversation_id", page)
         self.assertIn("Add &lt;b&gt;", page)
+        self.assertIn("is &lt;i&gt;", page)
+        self.assertEqual(plan.suspect, {"a" * 40})
+
+
+def promoted(mid, minute, at, conv="w", agent="agent-w"):
+    return {**memory(mid, minute, conv, agent), "promoted_to_kb_at": t(at).isoformat()}
+
+
+class Promoted(unittest.TestCase):
+    """Once a memory is promoted, searches return it from the knowledge base and Meko logs no ids for it."""
+
+    def look(self, calls, rows=(), replies=None):
+        meko = FakeMeko(calls, promoted=rows or [promoted("M", 1, 3)], replies=replies)
+        commits = [commit("early", "a", 4), commit("late", "a", 9)]
+        sessions = add_unfiled(meko, [session("w"), session("a")])
+        exposed, derived = trace("M", sessions)
+        found = unlinked("M", exposed, derived, commits, sessions, lambda s: True)
+        return exposed, [c.sha for c, _ in exposed_commits(exposed, commits)], [(why, [c.sha for c in m]) for _, why, m in found]
+
+    @staticmethod
+    def kb(minute, tool="context_search", n=1, **more):
+        return {**call(1, minute, "a", "agent-a", tool=tool), "kb_n": n, **more}
+
+    def test_possible_reader_is_reported(self):
+        for tool in ("context_search", "knowledgebase_search"):
+            exposed, traced, found = self.look([self.kb(5, tool)])
+            self.assertNotIn("a", exposed)
+            self.assertEqual((traced, found[0][1]), ([], ["late"]))
+            self.assertIn("which shared knowledge", found[0][0])
+
+    def test_search_that_could_not_return_it(self):
+        self.assertEqual(self.look([self.kb(5, n=0)])[2], [])      # nothing came from shared knowledge
+        self.assertEqual(self.look([self.kb(2)])[2], [])           # not promoted yet
+
+    def test_kept_contents_make_it_exact(self):
+        def rows(mid):
+            return [{"id": "chunk", "metadata_filters": {"source": "memory", "memory_id": mid}}, {"id": "file"}]
+        for tool, reply in (("context_search", lambda mid: {"results": {"knowledge_base": rows(mid), "memory": []}}),
+                            ("knowledgebase_search", lambda mid: {"results": rows(mid)}),
+                            ("memory_get_all", lambda mid: {"promoted_memories": [{"id": mid}]})):
+            asked = [self.kb(5, tool, has_contents=True)]
+            exposed, traced, found = self.look(asked, replies={1: json.dumps(reply("M"))})
+            self.assertEqual((exposed["a"].tool, traced, found), (tool, ["late"], []))
+            exposed, traced, found = self.look(asked, replies={1: json.dumps(reply("another"))})
+            self.assertEqual((set(exposed), traced, found), ({"w"}, [], []))      # proven not to have read it
+
+    def test_contents_cut_short_fall_back_to_possible(self):
+        _, _, found = self.look([self.kb(5, has_contents=True)], replies={1: '{"results": {"knowl'})
+        self.assertEqual(found[0][1], ["late"])
+
+    def test_listing_before_and_after_promotion(self):
+        for minute in (2, 5):
+            self.assertTrue(self.look([self.kb(minute, "memory_get_all", n=0)])[2])
+        self.assertTrue(self.look([self.kb(2, "memory_get_by_id", n=0)])[2])
+        self.assertEqual(self.look([self.kb(5, "memory_get_by_id", n=0)])[2], [])      # Meko refuses it by then
+
+    def test_find_the_promoted_memory(self):
+        meko = FakeMeko(promoted=[promoted("M", 1, 3)])
+        meko.tool = mock.Mock(side_effect=MekoError("memory_get_by_id: not_found"))
+        self.assertEqual(engine.get_memory(meko, "M"), {"memory": "M", "agent_id": "agent-w", "run_id": "w"})
+        with self.assertRaisesRegex(MekoError, "not_found"):
+            engine.get_memory(meko, "missing")
+
+
+class Correct(unittest.TestCase):
+    def rewrite(self, inserted=True, error="memory_update: memory_is_promoted"):
+        log = []
+
+        class Meko:
+            datapack = "pack"
+
+            def tool(self, name, /, **args):
+                log.append((name, args.get("text") or args.get("memory_ids")))
+                if name == "memory_update" and error:
+                    raise MekoError(error)
+                return {"results": [{"id": "new"}], "inserted_ids": ["new"] if inserted else [], "updated_ids": []}
+
+            def delete_promoted(self, mid):
+                log.append(("delete", mid))
+
+        plan = engine.Plan("R-1", "old", "wrong", "right", "w", "c", "2026-12-23T00:00:00")
+        try:
+            engine.rewrite(Meko(), plan, "old", "right", "w", "c")
+        except MekoError as err:
+            return [name for name, _ in log], plan, str(err)
+        return [name for name, _ in log], plan, None
+
+    def test_plain_memory_is_edited(self):
+        self.assertEqual(self.rewrite(error=None)[0], ["memory_update"])
+
+    def test_promoted_memory_is_replaced_before_the_old_one_goes(self):
+        steps, plan, _ = self.rewrite()
+        self.assertEqual(steps, ["memory_update", "memory_add", "memory_promote", "delete"])
+        self.assertEqual(plan.result["replaced"], {"old": "new"})
+
+    def test_old_memory_stays_if_the_new_one_is_not_promoted(self):
+        steps, plan, err = self.rewrite(inserted=False)
+        self.assertNotIn("delete", steps)
+        self.assertIn("left alone", err)
+
+    def test_other_errors_replace_nothing(self):
+        steps, _, err = self.rewrite(error="memory_update: not_found")
+        self.assertEqual((steps, err), (["memory_update"], "memory_update: not_found"))
 
 
 class Setup(unittest.TestCase):
