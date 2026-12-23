@@ -1,14 +1,17 @@
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from recall import engine, report  # noqa: E402
+from recall import cli, engine, report  # noqa: E402
 from recall.git import Commit, Repo  # noqa: E402
-from recall.trace import Session, exposed_commits, trace, when  # noqa: E402
+from recall.trace import Session, add_unfiled, exposed_commits, trace, unlinked, when  # noqa: E402
 
 T0 = datetime(2026, 12, 23, tzinfo=timezone.utc)
 
@@ -61,6 +64,137 @@ class Trace(unittest.TestCase):
         exposed, _ = trace("M", [session("a", [(5, "M")])])
         hits = exposed_commits(exposed, [commit("early", "a", 2), commit("late", "a", 7), commit("other", "z", 7)])
         self.assertEqual([c.sha for c, _ in hits], ["late"])
+
+
+class FakeMeko:
+    """The call log and memory list, two calls or memories to a page."""
+    datapack = "pack"
+
+    def __init__(self, calls=(), memories=(), ours=()):
+        self.calls, self.memories, self.ours = list(calls), list(memories), ours
+
+    def rest(self, path, **q):
+        if path == "/calls":
+            rows = [c for c in sorted(self.calls, key=lambda c: -c["id"]) if c["id"] < q.get("before", 10**9)]
+            return {"calls": rows[:2], "more": len(rows) > 2}
+        start = (q["page"] - 1) * 2
+        return {"memories": self.memories[start:start + 2], "total_pages": (len(self.memories) + 1) // 2}
+
+    def tool(self, name, /, **args):
+        assert name == "conversation_get", name
+        return {"metadata": {engine.SESSION_MARK: True} if args["conversation_id"] in self.ours else None}
+
+
+def call(n, minute, conv, agent, *ids, tool="memory_search"):
+    return {"id": n, "at": t(minute).isoformat(), "conversation_id": conv, "agent_id": agent, "tool": tool,
+            "steps": [{"step": tool, "ids": list(ids)}]}
+
+
+def memory(mid, minute, conv, agent):
+    return {"id": mid, "created_at": t(minute).isoformat(), "conversation_id": conv, "agent_id": agent, "data": mid}
+
+
+class Unlinked(unittest.TestCase):
+    """An agent that reads under the wrong conversation_id must never be missed silently."""
+
+    def look(self, sessions, commits, calls=(), memories=(), ours=()):
+        meko = FakeMeko(calls, memories, ours)
+        sessions = add_unfiled(meko, sessions)
+        exposed, derived = trace("M", sessions)
+        rows = unlinked("M", exposed, derived, commits, sessions, lambda s: engine.started_by_recall(meko, s))
+        return exposed, derived, [(e.session.agent, why, [c.sha for c in maybe]) for e, why, maybe in rows]
+
+    def test_no_id(self):
+        _, _, rows = self.look([session("a")], [commit("early", "a", 1), commit("late", "a", 9)],
+                               [call(1, 5, "", "agent-a", "M")])
+        self.assertEqual(rows, [("agent-a", "gave no conversation_id", ["late"])])
+
+    def test_unknown_id_under_another_agent_name(self):
+        _, _, rows = self.look([session("a")], [commit("late", "a", 9)], [call(1, 5, "madeup", "claude_code:x", "M")])
+        self.assertEqual(rows, [("claude_code:x", "gave a conversation_id that Meko does not know", ["late"])])
+
+    def test_agents_own_conversation(self):
+        _, _, rows = self.look([session("own", [(5, "M")]), session("a")], [commit("late", "a", 9)])
+        self.assertEqual(rows[0][1:], ("used a conversation that `recall session` did not start", ["late"]))
+
+    def test_id_of_an_earlier_session(self):
+        old, new = session("old", [(5, "M")]), session("new")
+        old.agent = new.agent = "cursor"
+        new.started = t(3)
+        commits = [commit("first", "old", 2), commit("late", "new", 9)]
+        self.assertEqual(self.look([old, new], commits)[2],
+                         [("cursor", "used the conversation_id of an earlier session", ["late"])])
+        new.started = t(7)          # opened after the read, so the read was not this session's
+        self.assertEqual(self.look([old, new], commits)[2], [])
+
+    def test_recall_session_without_commits_is_fine(self):
+        _, _, rows = self.look([session("a", [(1, "M")]), session("b")], [commit("x", "b", 9)], ours=("a",))
+        self.assertEqual(rows, [])
+
+    def test_trace_passes_through_an_unknown_session(self):
+        exposed, derived, rows = self.look(
+            [session("w", wrote=[(1, "M")]), session("b", [(8, "D")])], [commit("w1", "w", 2), commit("late", "b", 9)],
+            [call(1, 1, "w", "agent-w", "x"), call(2, 5, "madeup", "z", "M"), call(3, 8, "b", "agent-b", "D")],
+            [memory("M", 1, "w", "agent-w"), memory("other", 1, "w", "agent-w"), memory("D", 6, "madeup", "z")])
+        self.assertEqual((set(exposed), set(derived)), ({"w", "madeup", "b"}, {"other", "D"}))
+        self.assertEqual((exposed["b"].memory, exposed["b"].hop), ("D", 2))
+        self.assertEqual(rows, [("z", "gave a conversation_id that Meko does not know", [])])
+
+    def test_logged_read_is_not_added_twice(self):
+        a = session("a", [(5, "M")])
+        add_unfiled(FakeMeko([call(1, 5, "a", "agent-a", "M"), call(2, 6, "a", "agent-a", "M")]), [a])
+        self.assertEqual(len(a.reads), 2)
+
+    def test_commit_hook_warns_only_when_no_search_reached_the_session(self):
+        now = {"conversation": "s", "agent": "a", "started": t(0).isoformat()}
+        cases = (([call(1, 1, "", "a")], True), ([call(1, 1, "own", "a")], True),
+                 ([call(1, 1, "", "a"), call(2, 2, "s", "a")], False),      # it reached the session once
+                 ([call(1, 1, "ours", "b")], False), ([], False),            # another agent's session, no search
+                 ([call(1, -5, "", "a")], False))                            # before this session
+        for calls, warns in cases:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                cli.warn_unlinked(FakeMeko(calls, ours=("ours",)), now)
+            self.assertEqual("conversation_id=s" in err.getvalue(), warns, calls)
+
+    def test_report_says_so(self):
+        plan = engine.Plan("R-1", "m", "w", "r", "w", "c", "2026-12-23T00:00:00")
+        self.assertNotIn("Not fully traced", report.render(plan))
+        plan.unlinked = [{"session": "x", "agent": "<z>", "why": "gave no conversation_id", "at": "2026-12-23T00:00:00",
+                          "commits": [{"sha": "a" * 40, "subject": "Add <b>"}]}]
+        page = report.render(plan)
+        self.assertIn("Not fully traced", page)
+        self.assertIn("&lt;z&gt; gave no conversation_id", page)
+        self.assertIn("Add &lt;b&gt;", page)
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def test_recall_command_points_at_main(self):
+        project = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text())
+        self.assertEqual(project["project"]["scripts"], {"recall": "recall.cli:main"})
+        self.assertTrue(callable(cli.main))
+
+    def test_claude_imports_the_rules_once(self):
+        (self.dir / "CLAUDE.md").write_text("# Mine\n")
+        for _ in range(2):
+            cli.add_rules(self.dir, "pack")
+        self.assertEqual((self.dir / "CLAUDE.md").read_text(), "# Mine\n\n@AGENTS.md\n")
+        self.assertEqual((self.dir / "AGENTS.md").read_text().count("## Shared memory (Recall)"), 1)
+
+    def test_claude_file_is_made(self):
+        cli.add_rules(self.dir, "pack")
+        self.assertEqual((self.dir / "CLAUDE.md").read_text(), "@AGENTS.md\n")
+
+    def test_claude_symlink_is_left_alone(self):
+        (self.dir / "AGENTS.md").write_text("# Rules\n")
+        (self.dir / "CLAUDE.md").symlink_to("AGENTS.md")
+        cli.add_rules(self.dir, "pack")
+        self.assertNotIn("@AGENTS.md", (self.dir / "AGENTS.md").read_text())
 
 
 class Repair(unittest.TestCase):

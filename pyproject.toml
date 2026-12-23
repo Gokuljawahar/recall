@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recall-meko"
+version = "0.1.0"
+description = "Product recalls for wrong agent memories"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+recall = "recall.cli:main"
+
+[tool.setuptools]
+packages = ["recall"]

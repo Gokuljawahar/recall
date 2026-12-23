@@ -23,6 +23,7 @@ class Session:
     reads: list = field(default_factory=list)     # (time, memory id, tool)
     wrote: list = field(default_factory=list)     # (turn time, memory id, text)
     commits: dict = field(default_factory=dict)   # sha -> turn time
+    known: bool = True                            # False when Meko has no conversation with this id
 
 
 @dataclass
@@ -41,7 +42,7 @@ def load_sessions(meko):
         for row in page["conversations"]:
             sessions.append(load_session(meko, row))
         if not page["has_more"]:
-            return sessions
+            return add_unfiled(meko, sessions)
         offset += len(page["conversations"])
 
 
@@ -64,6 +65,64 @@ def load_session(meko, row):
         if not conv.get("thread_has_more"):
             return session
         offset += len(conv["thread"])
+
+
+def load_calls(meko, since=None):
+    """The datapack's call log, newest first. It has every call, whatever conversation_id it was sent with."""
+    query = {"datapack": meko.datapack, "limit": 200}
+    while True:
+        page = meko.rest("/calls", **query)
+        for call in page["calls"]:
+            if since and when(call["at"]) < since:
+                return
+            yield call
+        if not page["more"] or not page["calls"]:
+            return
+        query["before"] = page["calls"][-1]["id"]
+
+
+def load_memories(meko):
+    number = 1
+    while True:
+        page = meko.rest("/memories", datapack_id=meko.datapack, page=number, page_size=100)
+        yield from page["memories"]
+        if number >= page["total_pages"]:
+            return
+        number += 1
+
+
+def add_unfiled(meko, sessions):
+    """Add the reads and memories that no recorded turn holds.
+
+    A thread lacks whatever came after its last turn, and whatever was sent without its id. Calls sent
+    under an id Meko has no conversation for become a session of their own, so the trace can still pass
+    through them, and `unlinked` can say that their commits are not known.
+    """
+    by_id = {s.id: s for s in sessions}
+
+    def owner(conversation, agent, at):
+        key = conversation or f"no id, {agent}"
+        if key not in by_id:
+            by_id[key] = Session(key, agent, "", at, known=False)
+            sessions.append(by_id[key])
+        session = by_id[key]
+        if not session.known:
+            session.started = min(session.started, at)
+        return session
+
+    for call in load_calls(meko):
+        ids = [mid for step in call.get("steps") or [] for mid in step.get("ids") or []]
+        if ids:
+            at = when(call["at"])
+            session = owner(call["conversation_id"], call["agent_id"], at)
+            have = set(session.reads)
+            session.reads += [r for r in ((at, mid, call["tool"]) for mid in ids) if r not in have]
+    filed = {mid for s in sessions for _, mid, _ in s.wrote}
+    for memory in load_memories(meko):
+        if memory["id"] not in filed:
+            at = when(memory["created_at"])
+            owner(memory["conversation_id"], memory["agent_id"], at).wrote.append((at, memory["id"], memory["data"]))
+    return sessions
 
 
 def trace(memory_id, sessions):
@@ -103,9 +162,43 @@ def exposed_commits(exposed, commits):
         exposure = exposed.get(commit.conversation)
         if not exposure:
             continue
-        # The turn logged by the post-commit hook is exact. A rebase changes the sha, so fall back
-        # to the author date, which git keeps to the second.
-        made = exposure.session.commits.get(commit.sha) or commit.authored + timedelta(seconds=1)
-        if made >= exposure.at:
+        if made(commit, exposure.session) >= exposure.at:
             hits.append((commit, exposure))
     return hits
+
+
+def made(commit, session=None):
+    """When a commit was made. The turn logged by the post-commit hook is exact. A rebase changes the
+    sha, so fall back to the author date, which git keeps to the second."""
+    return (session and session.commits.get(commit.sha)) or commit.authored + timedelta(seconds=1)
+
+
+def unlinked(memory_id, exposed, derived, commits, sessions, started_by_recall):
+    """Reads that can't be tied to commits, because they were sent under the wrong conversation_id.
+
+    Returns [(Exposure, reason, [commits that may be affected but were not traced])]. An agent that
+    reads in one conversation and commits in another looks harmless on both sides, so say so.
+    """
+    by_id = {s.id: s for s in sessions}
+    traced = {c.sha for c, _ in exposed_commits(exposed, commits)}
+    others = [(c, by_id.get(c.conversation)) for c in commits if c.sha not in traced]
+    committed = {c.conversation for c in commits}
+    committers = {by_id[c].agent for c in committed if c in by_id}
+    found = []
+    for exposure in sorted(exposed.values(), key=lambda e: e.at):
+        mine = exposure.session
+        if mine.known and (mine.id in committed or started_by_recall(mine)):
+            # A real Recall session, but perhaps an old one: was a newer one open when it read this?
+            reads = [at for at, mid, _ in mine.reads if mid == memory_id or mid in derived]
+            maybe = [c for c, s in others if s and s.agent == mine.agent and s.id != mine.id
+                     and any(mine.started < s.started <= at <= made(c, s) for at in reads)]
+            if maybe:
+                found.append((exposure, "used the conversation_id of an earlier session", maybe))
+            continue
+        reason = "used a conversation that `recall session` did not start" if mine.known else \
+                 "gave no conversation_id" if mine.id.startswith("no id, ") else \
+                 "gave a conversation_id that Meko does not know"
+        # An agent that never committed under this name may have committed under another.
+        found.append((exposure, reason, [c for c, s in others if made(c, s) >= exposure.at and
+                                         (mine.agent not in committers or not s or s.agent == mine.agent)]))
+    return found

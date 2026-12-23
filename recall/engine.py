@@ -11,6 +11,7 @@ from . import trace as tracing
 from .meko import MekoError
 
 AGENT = "recall"
+SESSION_MARK = "recall_session"       # in the metadata of conversations that `recall session` made
 DEFECTIVE, HEALED, CLEARED = "defective", "already fixed", "cleared"
 
 
@@ -47,6 +48,7 @@ class Plan:
     derived: dict = field(default_factory=dict)
     readers: list = field(default_factory=list)      # every exposed session, with or without commits
     untraced: dict = field(default_factory=dict)     # defects at HEAD this recall can't explain
+    unlinked: list = field(default_factory=list)     # sessions whose commits can't be known, and the suspects
     commits_total: int = 0
     result: dict = field(default_factory=dict)
 
@@ -100,6 +102,16 @@ def get_memory(meko, memory_id):
     return memory.get("result", memory)
 
 
+def started_by_recall(meko, session):
+    """True if `recall session` made this conversation, so its commits carry its id."""
+    try:
+        found = meko.tool("conversation_get", datapack_id=meko.datapack, agent_id=session.agent,
+                          conversation_id=session.id)
+    except MekoError:
+        return False
+    return bool((found.get("metadata") or {}).get(SESSION_MARK))
+
+
 def make_plan(meko, repo, memory_id, truth, probe):
     memory = get_memory(meko, memory_id)
     wrong = memory["memory"]
@@ -109,13 +121,19 @@ def make_plan(meko, repo, memory_id, truth, probe):
     plan = Plan(f"R-{memory_id[:8]}", memory_id, wrong, truth, memory["agent_id"], memory["run_id"],
                 now.isoformat(timespec="seconds"))
 
-    exposed, plan.derived = tracing.trace(memory_id, tracing.load_sessions(meko))
+    sessions = tracing.load_sessions(meko)
+    exposed, plan.derived = tracing.trace(memory_id, sessions)
     exposed = {k: e for k, e in exposed.items() if e.session.agent != AGENT}
     plan.readers = [{"session": e.session.id, "agent": e.session.agent, "title": e.session.title,
                      "hop": e.hop, "via": e.memory, "how": e.tool, "read_at": e.at.isoformat(timespec="seconds")}
                     for e in sorted(exposed.values(), key=lambda e: e.at)]
     commits = repo.commits()
     plan.commits_total = len(commits)
+    plan.unlinked = [{"session": e.session.id, "agent": e.session.agent, "why": why,
+                      "at": e.at.isoformat(timespec="seconds"),
+                      "commits": [{"sha": c.sha, "subject": c.subject} for c in maybe]}
+                     for e, why, maybe in tracing.unlinked(memory_id, exposed, plan.derived, commits, sessions,
+                                                           lambda s: started_by_recall(meko, s))]
 
     at_head = probe.at("HEAD")
     explained = set()

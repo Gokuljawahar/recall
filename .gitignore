@@ -1,2 +1,4 @@
 __pycache__/
 R-*.html
+*.egg-info/
+build/

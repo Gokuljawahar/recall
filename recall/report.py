@@ -54,6 +54,14 @@ def render(plan):
     if derived:
         body.append("<h2>Memories written from it</h2><div class=wrap><table><tr><th>Memory</th><th>Agent</th>"
                     f"<th>Text</th><th>Now</th></tr>{derived}</table></div>")
+    if plan.unlinked:
+        body.append('<h2 class="hold">Not fully traced</h2><p>These agents had the memory, but did not use the '
+                    "conversation from <code>recall session</code>. Their commits can't be identified, so the "
+                    "counts above may be too low. Check the commits listed here by hand.</p><ul>" + "".join(
+                        f"<li>{e(u['agent'])} {e(u['why'])} ({e(u['at'][:19].replace('T', ' '))} UTC). "
+                        + ("May be affected: " + ", ".join(f"<code>{e(c['sha'][:8])}</code> {e(c['subject'])}"
+                                                           for c in u["commits"]) if u["commits"]
+                           else "No untraced commit came after it.") + "</li>" for u in plan.unlinked) + "</ul>")
     if plan.untraced:
         body.append("<h2>Failing, but not explained by this memory</h2><ul>" + "".join(
             f"<li><code>{e(f)}</code> {e(r)}</li>" for f, r in plan.untraced.items()) + "</ul>")

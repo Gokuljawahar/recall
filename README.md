@@ -33,11 +33,14 @@ searches and traces, commits, the check, the repair branch.
 ## Use it on a project
 
 ```sh
-export PYTHONPATH=/path/to/recall
-python3 -m recall init --datapack my-project            # hooks, AGENTS.md rules, datapack
-python3 -m recall session --agent cursor --title "Invoice totals"
-python3 -m recall find "rupees"                          # get the memory id
-python3 -m recall open MEMORY_ID --truth "PayGate returns paise." --check ./check.sh
+python3 -m venv ~/.local/share/recall-venv               # install the `recall` command once
+~/.local/share/recall-venv/bin/pip install -e /path/to/recall
+ln -s ~/.local/share/recall-venv/bin/recall ~/.local/bin/recall
+
+recall init --datapack my-project                        # hooks, datapack, rules in AGENTS.md and CLAUDE.md
+recall session --agent cursor --title "Invoice totals"
+recall find "rupees"                                     # get the memory id
+recall open MEMORY_ID --truth "PayGate returns paise." --check ./check.sh
 ```
 
 `open` is a dry run until you add `--apply`. To repair with a coding agent:
@@ -64,7 +67,10 @@ exits 0 when clean. Any other exit code stops the recall. See `demo/check_units.
 - It needs Meko running locally. The memory ids it traces are in local Meko's trace; Meko Cloud has not been tested.
 - A read proves an agent was *given* a memory, not that it used it. That is why the check decides.
 - The check is only as good as you make it.
-- Only commits made through a Recall session, on the current branch, are traced.
+- Only commits made through a Recall session, on the current branch, are traced. If an agent reads the memory
+  under a missing or different `conversation_id`, Recall can't tell which commits are its own. It warns at the
+  commit and in the report, and lists the commits to check by hand.
+- Only searches are traced. Meko does not log which memories `memory_get_all` or `memory_get_by_id` returned.
 - Reads of a memory after it was promoted to shared knowledge are not traced yet.
 - It cannot undo what the bad code already did in production, such as a wrong invoice that was sent.
 
