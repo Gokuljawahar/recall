@@ -20,6 +20,8 @@ def _token():
         out = subprocess.run(["meko", "token"], capture_output=True, text=True)
         if out.returncode == 0:
             return out.stdout.strip()
+        raise MekoError(f"`meko token` failed: {out.stderr.strip()[-300:]}. In an agent's sandbox, allow this "
+                        "command to run outside it, or set MEKO_TOKEN.")
     raise MekoError("No Meko token. Set MEKO_TOKEN, or install Meko so `meko token` works.")
 
 

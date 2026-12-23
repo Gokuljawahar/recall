@@ -5,11 +5,12 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from recall import cli, engine, report  # noqa: E402
+from recall import cli, engine, meko, report  # noqa: E402
 from recall.git import Commit, Repo  # noqa: E402
 from recall.trace import Session, add_unfiled, exposed_commits, trace, unlinked, when  # noqa: E402
 
@@ -173,6 +174,13 @@ class Setup(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+
+    def test_token_failure_says_why(self):
+        failed = subprocess.CompletedProcess([], 1, "", "meko: read-only file system\n")
+        with mock.patch.dict(meko.os.environ, clear=True), mock.patch.object(meko.shutil, "which", return_value="meko"), \
+                mock.patch.object(meko.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(meko.MekoError, "read-only file system.*sandbox"):
+                meko._token()
 
     def test_recall_command_points_at_main(self):
         project = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text())
